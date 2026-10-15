@@ -37,7 +37,7 @@ model = f'{lake}_2025'
 mitgcm_config, ds = open_mitgcm_ds_from_config('../../config.json', model)
 
 folder_path = os.path.dirname(mitgcm_config['datapath'])
-output_folder = os.path.join(folder_path, "seiche_analysis", "potential_energy")
+output_folder = os.path.join(folder_path, "energy_budget", "potential_energy")
 os.makedirs(output_folder, exist_ok=True)
 
 grid_resolution = 100

@@ -20,6 +20,35 @@ from matplotlib.figure import Figure
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def nearest_time(dates, requested, tolerance, source):
+    """Nearest timestamp within inclusive tolerance; ties choose the earlier one."""
+    dates = pd.DatetimeIndex(dates).dropna().unique().sort_values()
+    if dates.empty:
+        raise ValueError(f'No timestamps available for {source}')
+    delta = abs(dates - pd.Timestamp(requested))
+    closest = int(delta.argmin())
+    if delta[closest] > tolerance:
+        raise ValueError(f'No {source} within {tolerance} of {requested}; '
+                         f'nearest is {dates[closest]} (offset {delta[closest]})')
+    return dates[closest]
+
+
+def model_snapshots(data, cfg):
+    snapshots = {}
+    for path in data.glob('3Dsnaps.*.meta'):
+        parts = path.name.split('.')
+        if len(parts) == 3 and parts[1].isdigit() and path.with_suffix('.data').is_file():
+            date = pd.Timestamp(cfg['ref_date']) + pd.to_timedelta(int(parts[1])*cfg['dt'], unit='s')
+            snapshots[date] = path.with_suffix('')
+    return snapshots
+
+
+def nearest_rows(rows, requested, tolerance):
+    dates = pd.to_datetime(rows.date)
+    matched = nearest_time(dates, requested, tolerance, 'eddy catalogue snapshot')
+    return rows.loc[dates == matched].copy()
+
+
 def snapshot_rows(path, timestamp, cache_dir):
     """Bounded-memory scan; cache invalidates when source size/mtime changes."""
     stat = path.stat()
@@ -157,7 +186,7 @@ def eddy_layer_quads(i, j, xe, ye, elevation, top, bottom, depth):
     return vertices
 
 
-def _add_energy_panel(fig, data_dir, timestamp, window_days):
+def _add_energy_panel(fig, data_dir, timestamp, window_days, tolerance=pd.Timedelta(minutes=10)):
     """Add the full-resolution lake KE curve and an exact-time animation marker."""
     path = data_dir.parent / 'outputs_swirl' / 'ke_eddy' / 'ke_lake.csv'
     energy = pd.read_csv(path, usecols=['date', 'kinetic_energy_[MJ]'], parse_dates=['date'])
@@ -166,7 +195,7 @@ def _add_energy_panel(fig, data_dir, timestamp, window_days):
         raise ValueError(f'Duplicate kinetic-energy timestamps in {path}')
     half_window = pd.Timedelta(days=window_days / 2)
     start, end = timestamp - half_window, timestamp + half_window
-    selected = energy.loc[start:end]
+    selected = energy.loc[start-tolerance:end+tolerance]
     if selected.empty:
         raise ValueError(f'No lake kinetic energy in the selected window: {path}')
 
@@ -178,17 +207,19 @@ def _add_energy_panel(fig, data_dir, timestamp, window_days):
     eddy_energy = eddy_energy.sort_values('date').set_index('date')['kinetic_energy_eddy_[MJ]']
     if eddy_energy.index.has_duplicates:
         raise ValueError(f'Duplicate eddy kinetic-energy timestamps in {eddy_path}')
-    eddy_selected = eddy_energy.loc[start:end]
+    eddy_selected = eddy_energy.loc[start-tolerance:end+tolerance]
     if eddy_selected.empty or not np.isfinite(eddy_selected.to_numpy()).any():
         raise ValueError(f'No finite eddy kinetic energy in the selected window: {eddy_path}')
 
     def marker(date):
-        if date not in energy.index or not np.isfinite(energy.loc[date]):
-            raise ValueError(f'No finite lake kinetic energy at exact snapshot time {date}: {path}')
-        return go.Scatter(x=[date], y=[float(energy.loc[date])], mode='markers',
+        closest_date = nearest_time(energy.index, date, tolerance, 'lake KE')
+        eddy_date = nearest_time(eddy_energy.index, date, tolerance, 'eddy KE')
+        if not np.isfinite(energy.loc[closest_date]) or not np.isfinite(eddy_energy.loc[eddy_date]):
+            raise ValueError(f'Nonfinite kinetic energy near {date}')
+        return go.Scatter(x=[closest_date], y=[float(energy.loc[closest_date])], mode='markers',
             marker=dict(color='red', size=11, line=dict(color='white', width=1)),
             name='Displayed date', showlegend=False, xaxis='x', yaxis='y',
-            hovertemplate='%{x|%Y-%m-%d %H:%M}<br>Lake KE %{y:.2f} MJ<extra></extra>')
+            hovertemplate=f'Displayed date: {date}<br>KE sample: %{{x|%Y-%m-%d %H:%M:%S}}<br>Lake KE %{{y:.2f}} MJ<extra></extra>')
 
     fig.add_trace(go.Scatter(x=selected.index, y=selected.to_numpy(), mode='lines',
         line=dict(color='#294f73', width=2), name='Total lake kinetic energy',
@@ -242,8 +273,9 @@ def build_figure(timestamp='2025-09-17 00:30:00', model='lucerne_2025',
                  isotherm_h1=None, isotherm_stride=2, date_window_days=0,
                  date_step_hours=6, show_velocity=True, show_arrows=True,
                  show_eddies=True, show_thermocline=True, height=1000, width=None,
+                 time_tolerance_minutes=10,
                  _catalogue_rows=None, _window_rows=None, _include_energy=True):
-    """Return a Plotly figure. Time matching is exact; depths use nearest levels.
+    """Return a Plotly figure using nearest timestamps within the time tolerance.
 
     Eddy layers retain their recorded footprints, with boundary walls spanning
     the corresponding MITgcm cell interfaces, clipped to the lakebed. Arrows show U/V only;
@@ -253,6 +285,9 @@ def build_figure(timestamp='2025-09-17 00:30:00', model='lucerne_2025',
             or isotherm_stride < 1 or date_window_days < 0 or date_step_hours < 1):
         raise ValueError('Depth, stride, exaggeration and arrow_seconds must be positive')
     timestamp = pd.Timestamp(timestamp)
+    if not np.isfinite(time_tolerance_minutes) or time_tolerance_minutes < 0:
+        raise ValueError('time_tolerance_minutes must be finite and nonnegative')
+    tolerance = pd.Timedelta(minutes=time_tolerance_minutes)
     cfg = json.loads(Path(config_path).read_text())[host or socket.gethostname()][model]
     data, grid = Path(cfg['datapath']), Path(cfg['gridpath'])
     if catalogue is None:
@@ -264,14 +299,10 @@ def build_figure(timestamp='2025-09-17 00:30:00', model='lucerne_2025',
     if show_eddies and date_window_days and window_rows is None:
         half_window = pd.Timedelta(days=date_window_days / 2)
         window_rows = snapshot_rows_window(
-            catalogue, timestamp - half_window, timestamp + half_window, output_dir / 'cache')
-    steps = (timestamp - pd.Timestamp(cfg['ref_date'])).total_seconds() / cfg['dt']
-    iteration = round(steps)
-    if not np.isclose(steps, iteration, rtol=0, atol=1e-6):
-        raise ValueError('Requested timestamp is not an exact MITgcm iteration')
-    stem = data / f'3Dsnaps.{iteration:010d}'
-    if not stem.with_suffix(stem.suffix + '.meta').exists():
-        raise FileNotFoundError(f'No exact MITgcm snapshot for {timestamp}: {stem}.meta')
+            catalogue, timestamp - half_window - tolerance, timestamp + half_window + tolerance, output_dir / 'cache')
+    snapshots = model_snapshots(data, cfg)
+    model_time = nearest_time(list(snapshots), timestamp, tolerance, 'MITgcm snapshot')
+    stem = snapshots[model_time]
     fmt = cfg['endian']
     read = lambda name: rdmds(str(grid / name), machineformat=fmt)
     depth, xc, yc = read('Depth'), read('XC'), read('YC')
@@ -313,11 +344,12 @@ def build_figure(timestamp='2025-09-17 00:30:00', model='lucerne_2025',
         displacement_limit = max(float(np.max(np.abs(finite_displacement))), 0.1)
     if show_eddies:
         if _catalogue_rows is not None:
-            rows = _catalogue_rows.copy()
+            rows = nearest_rows(_catalogue_rows, timestamp, tolerance)
         elif window_rows is not None:
-            rows = window_rows.loc[window_rows.date == timestamp].copy()
+            rows = nearest_rows(window_rows, timestamp, tolerance)
         else:
-            rows = snapshot_rows(catalogue, timestamp, output_dir / 'cache')
+            candidates = snapshot_rows_window(catalogue, timestamp-tolerance, timestamp+tolerance, output_dir / 'cache')
+            rows = nearest_rows(candidates, timestamp, tolerance)
         if rows.empty:
             raise ValueError(f'No eddies in catalogue at {timestamp}')
         rows = rows[rows['depth_[m]'].abs() <= max_depth]
@@ -425,7 +457,9 @@ def build_figure(timestamp='2025-09-17 00:30:00', model='lucerne_2025',
         else:
             fig.add_trace(go.Cone(x=[], y=[], z=[], u=[], v=[], w=[],
                                   name='Current arrows', showlegend=False, showscale=False))
-    fig.update_layout(height=height, width=width, autosize=width is None, uirevision='lake-view', title=f'{model} — {timestamp}<br><sup>Eddy layers to {max_depth:g} m; horizontal U/V; vertical exaggeration ×{exaggeration:g}; {excluded_cells} dry eddy cells clipped</sup>',
+    eddy_time = pd.Timestamp(rows.date.iloc[0]) if show_eddies else None
+    matching_note = f'MITgcm: {model_time}' + (f'; eddies: {eddy_time}' if eddy_time is not None else '')
+    fig.update_layout(height=height, width=width, autosize=width is None, uirevision='lake-view', title=f'{model} — {timestamp}<br><sup>Eddy layers to {max_depth:g} m; horizontal U/V; vertical exaggeration ×{exaggeration:g}; {excluded_cells} dry eddy cells clipped<br>{matching_note}</sup>',
         scene=dict(xaxis_title='Model x (km)',yaxis_title='Model y (km)',zaxis_title='Elevation (m)',
                    aspectmode='manual',aspectratio=dict(x=1,y=np.ptp(y)/np.ptp(x),z=depth.max()*exaggeration/np.ptp(x)),
                    camera=dict(eye=dict(x=1.35,y=-1.6,z=1.1))),
@@ -437,9 +471,9 @@ def build_figure(timestamp='2025-09-17 00:30:00', model='lucerne_2025',
             isotherm_h1, isotherm_stride, date_window_days, date_step_hours,
             dict(show_velocity=show_velocity, show_arrows=show_arrows,
                  show_eddies=show_eddies, show_thermocline=show_thermocline,
-                 height=height, width=width))
+                 height=height, width=width, time_tolerance_minutes=time_tolerance_minutes))
     if _include_energy:
-        fig = _add_energy_panel(fig, data, timestamp, date_window_days)
+        fig = _add_energy_panel(fig, data, timestamp, date_window_days, tolerance)
     return fig
 
 
@@ -452,21 +486,23 @@ def _add_date_slider(fig, timestamp, window_rows, cfg, model, catalogue, config_
     desired_dates = list(pd.date_range(start, end, freq=pd.Timedelta(hours=date_step_hours)))
     if timestamp not in desired_dates:
         desired_dates.append(timestamp)
-    available_dates = (set(pd.to_datetime(window_rows.date).unique())
-                       if window_rows is not None else set(desired_dates))
-    data = Path(cfg['datapath'])
-    ref_date, dt = pd.Timestamp(cfg['ref_date']), cfg['dt']
+    tolerance = pd.Timedelta(minutes=display_options['time_tolerance_minutes'])
+    snapshots = model_snapshots(Path(cfg['datapath']), cfg)
     frame_dates = []
+    skipped = []
     for frame_date in sorted(set(desired_dates)):
-        if frame_date not in available_dates:
+        try:
+            nearest_time(list(snapshots), frame_date, tolerance, 'MITgcm snapshot')
+            if window_rows is not None:
+                nearest_time(pd.to_datetime(window_rows.date), frame_date, tolerance, 'eddy catalogue snapshot')
+        except ValueError as error:
+            if frame_date == timestamp:
+                raise
+            skipped.append(str(error))
             continue
-        steps = (frame_date - ref_date).total_seconds() / dt
-        iteration = round(steps)
-        if not np.isclose(steps, iteration, rtol=0, atol=1e-6):
-            continue
-        stem = data / f'3Dsnaps.{iteration:010d}'
-        if stem.with_suffix(stem.suffix + '.meta').exists():
-            frame_dates.append(frame_date)
+        frame_dates.append(frame_date)
+    if skipped:
+        warnings.warn(f'Skipped {len(skipped)} slider dates outside matching tolerance: {skipped[0]}', stacklevel=2)
     if timestamp not in frame_dates:
         raise ValueError('The selected timestamp is unavailable in the date window')
 
@@ -486,8 +522,8 @@ def _add_date_slider(fig, timestamp, window_rows, cfg, model, catalogue, config_
     frames, slider_steps = [], []
     active = 0
     for frame_date in frame_dates:
-        label = frame_date.strftime('%Y-%m-%d %H:%M')
-        frame_rows = (window_rows.loc[pd.to_datetime(window_rows.date) == frame_date]
+        label = frame_date.isoformat(sep=' ')
+        frame_rows = (nearest_rows(window_rows, frame_date, tolerance)
                       if window_rows is not None else None)
         if display_options['show_eddies'] and not (frame_rows['depth_[m]'].abs() <= max_depth).any():
             continue

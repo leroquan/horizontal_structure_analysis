@@ -89,3 +89,16 @@ The same panel includes eddy KE (orange) on a separate right-hand MJ axis,
 using `ke_eddy.csv` when present or `ke_eddies.csv` otherwise, with column
 `kinetic_energy_eddy_[MJ]`. Lake KE remains on the blue left axis and retains
 the synchronized red date marker. Both curves use the same selected window.
+
+
+Time matching now uses `time_tolerance_minutes=10` (inclusive). Each source
+is matched independently to the requested display date; ties use the earlier
+sample. The model lookup searches existing output files, rather than rounding
+to an iteration that may not exist. Eddy windows include tolerance padding.
+The KE curves retain their original timestamps, with padding at window edges.
+The red marker sits on the matched lake KE sample; hover distinguishes the
+requested date from that sample time. Matching KE values must be finite.
+The selected date fails clearly if a source is outside tolerance; slider dates
+without nearby model/eddy output are skipped with a warning. Missing KE for a
+displayed frame raises an error. Actual model and eddy times appear in the title.
+This supersedes the earlier exact-match behavior described above.
