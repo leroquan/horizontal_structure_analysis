@@ -15,11 +15,16 @@ sys.path.append('..//')
 from utils_mitgcm import open_mitgcm_ds_from_config
 from utils_energy_analysis import *
 
-lake = 'zug'
+
+import argparse
+parser = argparse.ArgumentParser()
+parser.add_argument("lake_name", type=str)
+args = parser.parse_args()
+lake = args.lake_name
+
 base_folder = rf"/storage/alplakes_test/{lake}_100m_2025"
 output_folder = os.path.join(base_folder, 'wind_analysis')
 os.makedirs(output_folder, exist_ok=True)
-bin_folder = os.path.join(rf'/home/leroquan@eawag.wroot.emp-eaw.ch/work_space/{lake}_100m_2025', 'binary_data')
 suffix=''
 
 def save_as_compressed_netcdf(ds: xr.DataArray, name: str, path: str):
@@ -34,10 +39,6 @@ def save_as_compressed_netcdf(ds: xr.DataArray, name: str, path: str):
 
     ds.to_netcdf(path, encoding=encoding)
 
-# Import datasets
-ds_wind = xr.open_dataset(os.path.join(bin_folder, "wind.nc"))
-ds_wind['time'] = ds_wind.time + np.timedelta64(30, 'm')
-
 model = f'{lake}_2025'
 mitgcm_config, ds = open_mitgcm_ds_from_config('..//config.json', model)
 grid_resolution = 100
@@ -51,7 +52,7 @@ tau_x = xr.open_dataarray(os.path.join(output_folder, f'wind_tau_x{suffix}.nc'))
 tau_y = xr.open_dataarray(os.path.join(output_folder, f'wind_tau_y{suffix}.nc'))
 
 # Wind Rate of Working
-ds_surface = ds.isel(Z=0)
+ds_surface = ds.isel(Z=0).sel(time=slice(pd.to_datetime('2025-03-01'), pd.to_datetime('2026-03-01')))
 
 u = ds_surface.UVEL.rename({'XG':'x', 'YC':'y'})
 u['x'] = tau_x['x']

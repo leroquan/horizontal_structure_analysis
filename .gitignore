@@ -1,3 +1,6 @@
 *.cpython-311.pyc
 eddies/__pycache__/*
 *.out
+utils_mitgcm/__pycache__/*
+eddies/physical_properties/__pycache__/*
+*__pycache__/*
